@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WebSocket 房间测试 (带用户列表)</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            max-width: 1000px;
+            margin: 50px auto;
+            padding: 20px;
+        }
+        .container {
+            display: grid;
+            grid-template-columns: 1fr 250px;
+            gap: 20px;
+        }
+        .main-panel {
+            border: 1px solid #ccc;
+            padding: 20px;
+            border-radius: 8px;
+        }
+        .user-panel {
+            border: 1px solid #ccc;
+            padding: 20px;
+            border-radius: 8px;
+            background: #f8f9fa;
+        }
+        .user-panel h3 {
+            margin-top: 0;
+            color: #333;
+        }
+        #userList {
+            list-style: none;
+            padding: 0;
+            margin: 0;
+        }
+        #userList li {
+            padding: 8px 10px;
+            margin: 5px 0;
+            background: white;
+            border-radius: 4px;
+            border-left: 3px solid #007bff;
+        }
+        #userList li.self {
+            border-left-color: #28a745;
+            font-weight: bold;
+        }
+        input, textarea {
+            width: 100%;
+            padding: 10px;
+            margin: 10px 0;
+            border: 1px solid #ddd;
+            border-radius: 4px;
+            box-sizing: border-box;
+        }
+        .input-row {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+        }
+        button {
+            padding: 10px 20px;
+            background: #007bff;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            margin: 5px;
+        }
+        button:hover {
+            background: #0056b3;
+        }
+        button:disabled {
+            background: #ccc;
+            cursor: not-allowed;
+        }
+        #messages {
+            height: 250px;
+            overflow-y: auto;
+            border: 1px solid #ddd;
+            padding: 10px;
+            margin: 10px 0;
+            background: #f9f9f9;
+            font-family: monospace;
+            font-size: 12px;
+        }
+        .status {
+            padding: 5px 10px;
+            border-radius: 4px;
+            display: inline-block;
+        }
+        .connected {
+            background: #d4edda;
+            color: #155724;
+        }
+        .disconnected {
+            background: #f8d7da;
+            color: #721c24;
+        }
+        .info-bar {
+            display: flex;
+            gap: 20px;
+            margin: 10px 0;
+            padding: 10px;
+            background: #f0f0f0;
+            border-radius: 4px;
+        }
+        .info-item {
+            font-size: 14px;
+        }
+        .info-label {
+            font-weight: bold;
+            color: #666;
+        }
+        .msg-ack { color: #28a745; }
+        .msg-update { color: #007bff; }
+        .msg-resync { color: #ffc107; }
+        .msg-error { color: #dc3545; }
+        .msg-init { color: #6f42c1; }
+        .msg-user { color: #17a2b8; }
+    </style>
+</head>
+<body>
+    <h1>WebSocket 房间测试 (带用户列表)</h1>
+    <div class="container">
+        <div class="main-panel">
+            <div class="input-row">
+                <div>
+                    <label>房间 ID:</label>
+                    <input type="text" id="roomId" value="room1">
+                </div>
+                <div>
+                    <label>用户名:</label>
+                    <input type="text" id="username" placeholder="输入用户名">
+                </div>
+            </div>
+            
+            <button id="connectBtn">连接</button>
+            <button id="disconnectBtn" disabled>断开</button>
+            <span id="status" class="status disconnected">未连接</span>
+            
+            <div class="info-bar">
+                <div class="info-item">
+                    <span class="info-label">当前 Seq:</span>
+                    <span id="currentSeq">0</span>
+                </div>
+                <div class="info-item">
+                    <span class="info-label">待确认:</span>
+                    <span id="pendingCount">0</span>
+                </div>
+                <div class="info-item">
+                    <span class="info-label">当前用户:</span>
+                    <span id="currentUser">-</span>
+                </div>
+            </div>
+            
+            <div>
+                <label>发送消息:</label>
+                <textarea id="messageInput" rows="3" placeholder="输入消息..." disabled></textarea>
+            </div>
+            
+            <button id="sendBtn" disabled>发送</button>
+            <button id="sendBadSeqBtn" disabled>发送错误 Seq (测试)</button>
+            
+            <div>
+                <label>消息日志:</label>
+                <div id="messages"></div>
+            </div>
+        </div>
+        
+        <div class="user-panel">
+            <h3>在线用户</h3>
+            <ul id="userList">
+                <li style="color: #999; border-left-color: #ccc;">未连接</li>
+            </ul>
+        </div>
+    </div>
+
+    <script>
+        let ws = null;
+        let clientSeq = 0;
+        let pendingMessages = [];
+        let isResyncing = false;
+        let currentUsername = '';
+
+        const connectBtn = document.getElementById('connectBtn');
+        const disconnectBtn = document.getElementById('disconnectBtn');
+        const sendBtn = document.getElementById('sendBtn');
+        const sendBadSeqBtn = document.getElementById('sendBadSeqBtn');
+        const roomIdInput = document.getElementById('roomId');
+        const usernameInput = document.getElementById('username');
+        const messageInput = document.getElementById('messageInput');
+        const messagesDiv = document.getElementById('messages');
+        const statusSpan = document.getElementById('status');
+        const currentSeqSpan = document.getElementById('currentSeq');
+        const pendingCountSpan = document.getElementById('pendingCount');
+        const currentUserSpan = document.getElementById('currentUser');
+        const userListUl = document.getElementById('userList');
+
+        function updateStatus(connected) {
+            if (connected) {
+                statusSpan.textContent = '已连接';
+                statusSpan.className = 'status connected';
+                connectBtn.disabled = true;
+                disconnectBtn.disabled = false;
+                sendBtn.disabled = false;
+                sendBadSeqBtn.disabled = false;
+                messageInput.disabled = false;
+                roomIdInput.disabled = true;
+                usernameInput.disabled = true;
+            } else {
+                statusSpan.textContent = '未连接';
+                statusSpan.className = 'status disconnected';
+                connectBtn.disabled = false;
+                disconnectBtn.disabled = true;
+                sendBtn.disabled = true;
+                sendBadSeqBtn.disabled = true;
+                messageInput.disabled = true;
+                roomIdInput.disabled = false;
+                usernameInput.disabled = false;
+                currentUserSpan.textContent = '-';
+                userListUl.innerHTML = '<li style="color: #999; border-left-color: #ccc;">未连接</li>';
+            }
+        }
+
+        function updateSeqDisplay() {
+            currentSeqSpan.textContent = clientSeq;
+            pendingCountSpan.textContent = pendingMessages.length;
+        }
+
+        function updateUserList(users) {
+            userListUl.innerHTML = '';
+            users.forEach(user => {
+                const li = document.createElement('li');
+                li.textContent = user;
+                if (user === currentUsername) {
+                    li.className = 'self';
+                    li.textContent += ' (我)';
+                }
+                userListUl.appendChild(li);
+            });
+        }
+
+        function addMessage(message, type = '') {
+            const div = document.createElement('div');
+            div.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
+            if (type) {
+                div.className = `msg-${type}`;
+            }
+            messagesDiv.appendChild(div);
+            messagesDiv.scrollTop = messagesDiv.scrollHeight;
+        }
+
+        function sendMessage(data, forceBadSeq = false) {
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+            const seq = forceBadSeq ? 999 : clientSeq + 1;
+            const message = JSON.stringify({
+                seq: seq,
+                data: data
+            });
+
+            if (!forceBadSeq) {
+                pendingMessages.push({ seq, data });
+            }
+            
+            ws.send(message);
+            addMessage(`发送 (seq=${seq}): ${data}`, '');
+            updateSeqDisplay();
+        }
+
+        function handleResync(currentSeq) {
+            isResyncing = true;
+            addMessage(`收到 resync 指令, 当前服务端 seq: ${currentSeq}`, 'resync');
+            
+            clientSeq = currentSeq;
+            pendingMessages = [];
+            
+            addMessage(`已重新同步, clientSeq 重置为 ${clientSeq}`, 'resync');
+            updateSeqDisplay();
+            isResyncing = false;
+        }
+
+        connectBtn.addEventListener('click', () => {
+            const roomId = roomIdInput.value.trim();
+            const username = usernameInput.value.trim() || `User_${Math.floor(Math.random() * 10000)}`;
+            
+            if (!roomId) {
+                alert('请输入房间 ID');
+                return;
+            }
+
+            currentUsername = username;
+            currentUserSpan.textContent = username;
+            clientSeq = 0;
+            pendingMessages = [];
+            updateSeqDisplay();
+
+            const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            const wsUrl = `${protocol}//${window.location.host}/ws/${roomId}?username=${encodeURIComponent(username)}`;
+            ws = new WebSocket(wsUrl);
+
+            ws.onopen = () => {
+                updateStatus(true);
+                addMessage(`已连接到房间: ${roomId}, 用户名: ${username}`, 'init');
+            };
+
+            ws.onmessage = (event) => {
+                try {
+                    const message = JSON.parse(event.data);
+                    
+                    switch (message.type) {
+                        case 'init':
+                            clientSeq = message.current_seq;
+                            addMessage(`初始化, 当前 seq: ${clientSeq}`, 'init');
+                            if (message.users) {
+                                updateUserList(message.users);
+                                addMessage(`在线用户: ${message.users.join(', ')}`, 'user');
+                            }
+                            updateSeqDisplay();
+                            break;
+
+                        case 'ack':
+                            addMessage(`收到 ack (seq=${message.seq})`, 'ack');
+                            pendingMessages = pendingMessages.filter(m => m.seq !== message.seq);
+                            clientSeq = Math.max(clientSeq, message.seq);
+                            updateSeqDisplay();
+                            break;
+
+                        case 'update':
+                            addMessage(`收到更新 (seq=${message.seq}): ${message.data}`, 'update');
+                            clientSeq = Math.max(clientSeq, message.seq);
+                            updateSeqDisplay();
+                            break;
+
+                        case 'user_list':
+                            updateUserList(message.users);
+                            addMessage(`用户列表更新: ${message.users.join(', ')}`, 'user');
+                            break;
+
+                        case 'resync':
+                            handleResync(message.current_seq);
+                            break;
+
+                        case 'error':
+                            addMessage(`错误: ${message.message}`, 'error');
+                            break;
+
+                        default:
+                            addMessage(`未知消息类型: ${event.data}`);
+                    }
+                } catch (e) {
+                    addMessage(`解析错误: ${event.data}`, 'error');
+                }
+            };
+
+            ws.onclose = () => {
+                updateStatus(false);
+                addMessage('连接已断开', '');
+            };
+
+            ws.onerror = (error) => {
+                addMessage('连接错误', 'error');
+            };
+        });
+
+        disconnectBtn.addEventListener('click', () => {
+            if (ws) {
+                ws.close();
+            }
+        });
+
+        sendBtn.addEventListener('click', () => {
+            const message = messageInput.value.trim();
+            if (message) {
+                sendMessage(message);
+                messageInput.value = '';
+            }
+        });
+
+        sendBadSeqBtn.addEventListener('click', () => {
+            const message = messageInput.value.trim() || 'test bad seq';
+            sendMessage(message, true);
+        });
+
+        messageInput.addEventListener('keypress', (e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                sendBtn.click();
+            }
+        });
+
+        usernameInput.value = `User_${Math.floor(Math.random() * 10000)}`;
+    </script>
+</body>
+</html>
